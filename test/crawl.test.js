@@ -459,7 +459,7 @@ it("reads a section revealed by scrolling and preserves the initial viewport and
   assert.doesNotMatch(markdown, /Unreleased offer|Old offer|Scrolled away/);
 });
 
-it("keeps every drawn Plotly point with its trace and excludes hidden and out-of-range data", async () => {
+it("keeps every drawn chart point with its trace and excludes hidden and out-of-range data", async () => {
   const url = serve("/plot", "text/html", `<h1>Trend</h1>
     <div class="js-plotly-plot"><svg width="120" height="100">
       <g class="pielayer"><g class="trace"><g class="slice"><path class="surface"/><path class="surface"/><path class="surface"/></g></g></g>

@@ -40,8 +40,8 @@ describe("parseIntoSections", () => {
       "```",
       "",
       "~~~hcl",
-      "# Terraform comment",
-      'resource "aws_s3_bucket" "b" {}',
+      "# Configuration comment",
+      'service "storage" {}',
       "~~~",
       "",
       "## Next Steps",
@@ -55,7 +55,7 @@ describe("parseIntoSections", () => {
       ["Install", "Next Steps"]
     );
     assert.match(sections[0].content, /# Install CLI/);
-    assert.match(sections[0].content, /# Terraform comment/);
+    assert.match(sections[0].content, /# Configuration comment/);
   });
 
   it("handles 4-backtick outer fences containing 3-backtick inner fences", () => {
@@ -121,13 +121,13 @@ describe("htmlToMarkdown & extractContent", () => {
       <article>
         <h1>Code Guide</h1>
         <p>${"This is a real article paragraph with enough words for Readability to extract cleanly. ".repeat(6)}</p>
-        <pre><code class="lang-azurecli">az account show\n</code></pre>
+        <pre><code class="lang-sh">echo ready\n</code></pre>
         <pre><code class="language-python"># hi\nprint(1)\n</code></pre>
       </article>
     </body></html>`;
-    const extracted = extractContent(html, "https://learn.microsoft.com/en-us/test");
+    const extracted = extractContent(html, "https://docs.example.test/guide");
     const md = htmlToMarkdown(extracted.content);
-    assert.ok(md.includes("```azurecli\naz account show\n```"));
+    assert.ok(md.includes("```sh\necho ready\n```"));
     assert.ok(md.includes("```python\n# hi\nprint(1)\n```"));
   });
 

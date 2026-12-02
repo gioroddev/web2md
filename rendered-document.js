@@ -102,7 +102,7 @@ export function snapshotRenderedDocument(limit) {
   }
 
   function appendPlotValues(plot, container) {
-    // Read only marks actually drawn in a Plotly SVG. Its calculated coordinates
+    // Read only marks actually drawn in the chart. Its calculated coordinates
     // account for category order, dates and aggregation. Raw trace arrays may
     // include hidden series or points outside the current axis range.
     const traces = new Map();
@@ -122,7 +122,7 @@ export function snapshotRenderedDocument(limit) {
         const value = axis.c2d(coordinate);
         if (typeof value === "string" || Number.isFinite(value)) return value;
       } catch {
-        // An incompatible Plotly axis still has its visible SVG labels.
+        // An incompatible axis still has its visible SVG labels.
       }
     }
     for (const mark of plot.querySelectorAll(".pielayer .slice path.surface, .barlayer .point path, .scatterlayer .points path.point")) {
