@@ -1,7 +1,7 @@
 import { describe, it, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -378,7 +378,7 @@ describe("HTTP fetching, caching, concurrency, search, and MCP server", () => {
     const js = await fetchAndParse(`${baseUrl}/data.json`, false);
     assert.equal(js.title, "data.json");
     assert.match(js.markdown, /^```json\n/);
-    assert.match(js.markdown, /"name": "web2md"/);
+    assert.equal(js.markdown, '```json\n{"name":"web2md","ok":true}\n```');
   });
 
   it("deduplicates concurrent in-flight fetches and supports refresh=true", async () => {
@@ -398,20 +398,30 @@ describe("HTTP fetching, caching, concurrency, search, and MCP server", () => {
     assert.equal(refreshed.fromCache, false);
     assert.equal(hitCounts.get("/slow-article"), 2);
 
-    const files = await readdir(cacheDir);
-    assert.ok(files.every((f) => f.endsWith(".json")));
+    const [bucket] = await readdir(cacheDir);
+    const versions = await readdir(join(cacheDir, bucket));
+    assert.equal(versions.length, 1);
+    assert.ok(versions[0].endsWith(".json"));
   });
 
-  it("prunes expired .json and orphaned .tmp cache files", async () => {
-    const oldJson = join(cacheDir, "old.json");
-    const freshJson = join(cacheDir, "fresh.json");
-    const orphanTmp = join(cacheDir, "orphan.tmp");
-    const recentTmp = join(cacheDir, "recent.tmp");
+  it("prunes only expired web2md entries and orphaned web2md temp files", async () => {
+    const key = urlToKey("https://example.com/");
+    const bucket = join(cacheDir, `web2md-v2-${key.slice(0, 2)}`);
+    await mkdir(bucket);
+    const oldJson = join(bucket, `${key}.01790000000000000-0123456789ab.json`);
+    const freshName = `${key}.01790000000000100-abcdef012345.json`;
+    const freshJson = join(bucket, freshName);
+    const orphanTmp = join(bucket, `${key}.01790000000000000-0123456789ab.tmp`);
+    const recentName = `${key}.01790000000000100-abcdef012345.tmp`;
+    const recentTmp = join(bucket, recentName);
+    const unrelated = ["package.json", "notes.tmp", `${urlToKey("https://example.org/")}.json`];
     await Promise.all([
       writeFile(oldJson, "{}"),
       writeFile(freshJson, "{}"),
       writeFile(orphanTmp, "{}"),
       writeFile(recentTmp, "{}"),
+      ...unrelated.map(name => writeFile(join(cacheDir, name), "{}")),
+      writeFile(join(bucket, "owner.json"), "{}"),
     ]);
 
     const now = Date.now();
@@ -419,11 +429,14 @@ describe("HTTP fetching, caching, concurrency, search, and MCP server", () => {
     const twentyMinAgo = new Date(now - 20 * 60 * 1000);
     await utimes(oldJson, twoDaysAgo, twoDaysAgo);
     await utimes(orphanTmp, twentyMinAgo, twentyMinAgo);
+    for (const name of unrelated) await utimes(join(cacheDir, name), twoDaysAgo, twoDaysAgo);
+    await utimes(join(bucket, "owner.json"), twoDaysAgo, twoDaysAgo);
 
     const removed = await pruneCache(cacheDir, now);
     assert.equal(removed, 2);
-    const remaining = (await readdir(cacheDir)).sort();
-    assert.deepEqual(remaining, ["fresh.json", "recent.tmp"]);
+    assert.deepEqual((await readdir(bucket)).sort(), [freshName, recentName, "owner.json"].sort());
+    const remaining = await readdir(cacheDir);
+    assert.ok(unrelated.every(name => remaining.includes(name)));
   });
 
   it("searches headings, returns up to 3 excerpts per section, and caps sections at 20", async () => {
@@ -477,6 +490,7 @@ describe("HTTP fetching, caching, concurrency, search, and MCP server", () => {
         arguments: { url: `${baseUrl}/404`, render_js: false },
       });
       assert.equal(err404.isError, true);
+      assert.match(err404.content[0].text, /^<external-web-content>/);
       assert.match(err404.content[0].text, /HTTP 404/);
 
       const emptyQuery = await client.callTool({
@@ -489,6 +503,7 @@ describe("HTTP fetching, caching, concurrency, search, and MCP server", () => {
         name: "web_section",
         arguments: { url: `${baseUrl}/injection-title`, headings: "Missing", render_js: false },
       });
+      assert.equal(missSection.isError, true);
       assert.match(missSection.content[0].text, /^<external-web-content>/);
       assert.equal(
         (missSection.content[0].text.match(/<\/external-web-content>/gi) || []).length,

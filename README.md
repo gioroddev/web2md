@@ -46,7 +46,7 @@ Additional:
 
 ### Caching
 
-Results are cached for 24 hours. Same URL = instant response on subsequent calls.
+Successful crawls are cached for 24 hours. Tool output includes the fetch time. Use `refresh=true` when prices, availability, or other time-sensitive values need a new observation.
 
 ### When NOT to Use web2md
 
@@ -109,7 +109,7 @@ Solution:
 - Runs 100% locally — no third-party services see your content
 - 24-hour disk cache — same URL = instant response
 - Playwright rendering — handles JS-heavy SPAs
-- Readability extraction — removes ads, nav, cruft
+- Preserves the rendered reading order, including tables, callouts, and sibling sections
 
 ## Installation
 
@@ -240,11 +240,19 @@ All tools support:
 | `render_js` | `true` | Use Playwright for JS rendering. Set `false` for static sites (faster). |
 | `refresh` | `false` | Bypass the 24-hour disk cache and force a fresh fetch. |
 
+## What a crawl captures
+
+By default, web2md opens the URL in a fresh Chromium session, follows redirects, and captures the rendered document. It uses the page's visibility styles and includes text in open shadow roots, current text-field values, and selected dropdown labels. Headings in the outline use their display text. Content and sections retain the links, code, notes, and table cells from the page. Tables with spanning cells or other structures that GFM cannot express are included as HTML.
+
+The result represents the page state reached by that navigation. Signing in, clicking a tab, scrolling to load more records, or choosing a different viewport can reveal other content. Embedded frames are linked by URL. Images use their links or alt text. Data drawn on a canvas or in a video requires a text alternative to appear in the crawl. `web_content` marks truncation at the requested token budget.
+
+Static mode (`render_js=false`) reads the HTTP response with a 30-second timeout. Raw Markdown, text, and JSON retain their source text and numeric precision. The tools return an error for a failed render, an incomplete or unsuccessful HTTP response, unsupported media, an empty extraction, or a main document over 10 MiB. The size limit applies to decoded document bytes and the rendered HTML snapshot.
+
 ## Cache
 
-- Location: `~/.cache/web2md/` (override with `WEB2MD_CACHE_DIR`)
-- TTL: 24 hours (expired entries are pruned lazily on writes)
-- Clear: `rm -rf ~/.cache/web2md`
+`WEB2MD_CACHE_DIR` overrides the default `~/.cache/web2md/`. Each rendering mode has its own cache entries. Chromium preserves route fragments. Static requests to different fragments can share the body and retain their own source URLs. After a redirect, the output identifies both the destination and the requested URL.
+
+Writes publish complete versions atomically. When multiple MCP processes share a cache, the latest successful fetch by start time takes precedence. Lazy cleanup removes expired web2md files from the versioned cache directories. Earlier cache formats are ignored on upgrade.
 
 ## Token Savings Example
 
@@ -263,7 +271,7 @@ All tools support:
 ## How It Works
 
 1. **Fetch**: Playwright renders JS-heavy pages (or simple fetch for static)
-2. **Extract**: Mozilla Readability removes boilerplate
+2. **Extract**: Preserve the document body in order and use Mozilla Readability for article metadata
 3. **Convert**: Turndown converts HTML → GitHub-flavored Markdown
 4. **Parse**: Splits into sections by heading
 5. **Cache**: Stores result for 24h
@@ -281,9 +289,8 @@ npx playwright install chromium
 - Try `render_js=false` for static sites
 
 **Stale content**
-```bash
-rm -rf ~/.cache/web2md
-```
+
+Pass `refresh=true` to any tool to fetch the page again.
 
 ## License
 
