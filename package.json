@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node server.js",
+    "test": "node --test test/*.test.js",
     "postinstall": "npx playwright install chromium"
   },
   "engines": {
