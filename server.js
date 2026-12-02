@@ -14,7 +14,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Readability } from "@mozilla/readability";
 import TurndownService from "turndown";
-import { gfm } from "turndown-plugin-gfm";
+import { strikethrough, tables, taskListItems } from "turndown-plugin-gfm";
 import { JSDOM } from "jsdom";
 import { chromium } from "playwright";
 import { createHash, randomBytes } from "crypto";
@@ -110,7 +110,8 @@ export function classifyContentType(rawContentType, url) {
   if (!mime || mime === "text/html" || mime === "application/xhtml+xml") {
     return "html";
   }
-  if (mime === "text/markdown" || mime === "text/x-markdown") {
+  if (mime === "text/markdown" || mime === "text/x-markdown" ||
+      (mime === "text/plain" && /\.(md|markdown|mdown)$/i.test(String(url).split(/[?#]/, 1)[0]))) {
     return "markdown";
   }
   if (mime === "application/json" || mime.endsWith("+json")) {
@@ -189,7 +190,7 @@ export function urlToKey(url, renderJs = true) {
     }
   }
   return createHash("sha256")
-    .update(`${renderJs ? "js" : "http"}:${normalized}`)
+    .update(`v3:${renderJs ? "js" : "http"}:${normalized}`)
     .digest("hex")
     .slice(0, 32);
 }
@@ -271,7 +272,10 @@ async function getCached({ bucket, key }) {
         if (Date.now() - (await file.stat()).mtimeMs > CACHE_TTL_MS) return null;
         const data = JSON.parse(await file.readFile("utf8"));
         if (typeof data?.markdown !== "string" || !data.markdown.trim() ||
-            typeof data.finalUrl !== "string" || !Array.isArray(data.sections)) {
+            typeof data.title !== "string" || typeof data.finalUrl !== "string" ||
+            !["html", "text", "json", "markdown"].includes(data.contentKind) || !Array.isArray(data.sections) ||
+            !data.sections.every(s => Number.isInteger(s.start) && Number.isInteger(s.end) &&
+              s.start >= 0 && s.start <= s.end && s.end <= data.markdown.length)) {
           return null;
         }
         return data;
@@ -303,13 +307,49 @@ async function setCache({ dir, bucket, key }, version, data) {
 }
 
 // === TURNDOWN ===
-function createTurndown(markHeading) {
+function escapeMarkdownText(text) {
+  // Literal HTML in a title or text node must still be text in a Markdown reader.
+  const encoded = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/~/g, "&#126;");
+  return TurndownService.prototype.escape(encoded);
+}
+
+function markdownLabel(text) {
+  return escapeMarkdownText(text.replace(/\s+/g, " ").trim());
+}
+
+function preformattedText(pre) {
+  let text = "";
+  let lineBoundary = false;
+  function visit(node) {
+    const isBreak = node.localName === "br";
+    if (node.nodeType === 3 || isBreak) {
+      const value = node.nodeType === 3 ? node.nodeValue : "\n";
+      if (!value) return;
+      if (lineBoundary && text && !text.endsWith("\n") && (isBreak || !value.startsWith("\n"))) text += "\n";
+      text += value;
+      lineBoundary = false;
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const block = ["div", "p", "li"].includes(node.localName) || node.hasAttribute("data-web2md-code-line");
+    if (block) lineBoundary = true;
+    for (const child of node.childNodes) visit(child);
+    if (block) lineBoundary = true;
+  }
+  visit(pre);
+  return text;
+}
+
+const LANDMARK = "main, article, [role=main], [role=article]";
+
+function createTurndown(markHeading, markEnd) {
   const td = new TurndownService({
     headingStyle: "atx",
     codeBlockStyle: "fenced",
     bulletListMarker: "-",
   });
-  td.use(gfm);
+  td.use([tables, strikethrough, taskListItems]);
+  td.escape = escapeMarkdownText;
   td.remove(["script", "style", "template"]);
   td.addRule("headingLabel", {
     filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
@@ -317,13 +357,19 @@ function createTurndown(markHeading) {
       const heading = content.replace(/\s*\n\s*/g, " ").trim();
       const label = node.textContent.replace(/\u200b/g, "").replace(/\s+/g, " ").trim();
       const level = Number(node.nodeName[1]);
-      const mark = markHeading ? markHeading(level, label || heading, heading) : "";
+      const mark = markHeading ? markHeading(level, label || heading, node.closest(LANDMARK)) : "";
       return `\n\n${"#".repeat(level)} ${mark}${heading}\n\n`;
     },
   });
+  if (markEnd) {
+    td.addRule("landmark", {
+      filter: node => node.matches(LANDMARK),
+      replacement: (content, node) => `\n\n${content.replace(/\n*$/, tail => markEnd(node) + tail)}\n\n`,
+    });
+  }
   td.addRule("structuredTable", {
     filter: (node) => node.nodeName === "TABLE" && (
-      !node.rows.length || node.querySelector("caption, [rowspan], [colspan], table, br, pre") ||
+      !node.rows.length || node.querySelector("caption, [rowspan], [colspan], table, br, pre, ol, ul, p") ||
       node.innerHTML.includes("|")
     ),
     // GFM has no syntax for spanning cells. Keep the original cell boundaries.
@@ -342,27 +388,14 @@ function createTurndown(markHeading) {
     },
   });
 
-  // Preserve language hints on docs sites (e.g. Microsoft Learn) that use class="lang-*"
-  td.addRule("langPrefixedCodeBlock", {
-    filter: (node) =>
-      node.nodeName === "PRE" &&
-      node.firstChild &&
-      node.firstChild.nodeName === "CODE" &&
-      /(?:^|\s)lang-(\S+)/.test(node.firstChild.getAttribute("class") || "") &&
-      !/(?:^|\s)language-(\S+)/.test(node.firstChild.getAttribute("class") || ""),
-    replacement: (_content, node, options) => {
-      const className = node.firstChild.getAttribute("class") || "";
-      const lang = (className.match(/(?:^|\s)lang-(\S+)/) || [null, ""])[1];
-      const code = node.firstChild.textContent || "";
-      const fenceChar = options.fence.charAt(0);
-      let fenceSize = 3;
-      const fenceInCode = new RegExp(`^${fenceChar}{3,}`, "gm");
-      let m;
-      while ((m = fenceInCode.exec(code))) {
-        if (m[0].length >= fenceSize) fenceSize = m[0].length + 1;
-      }
-      const fence = fenceChar.repeat(fenceSize);
-      return `\n\n${fence}${lang}\n${code.replace(/\n$/, "")}\n${fence}\n\n`;
+  td.addRule("preformattedBlock", {
+    filter: "pre",
+    replacement: (_content, node) => {
+      const classes = [node.querySelector("code")?.className, node.className].filter(Boolean).join(" ");
+      const lang = classes.match(/(?:^|\s)(?:language-|lang-|brush:\s*)([\w.+#-]+)/i)?.[1] ||
+        node.parentElement?.getAttribute("class")?.match(/(?:^|\s)highlight-(?:text|source)-([\w.+#-]+)/)?.[1] || "";
+      const code = preformattedText(node);
+      return `\n\n${fencedText(code, lang)}\n\n`;
     },
   });
 
@@ -384,30 +417,97 @@ function snapshotRenderedDocument(limit) {
     snapshot.head.append(snapshot.importNode(meta, false));
   }
 
+  function describeIconGroup(element) {
+    // Some sites communicate a value entirely by recoloring a row of icon-font glyphs.
+    // Describe the observed sequence when the publisher supplies no text equivalent.
+    if (element.childElementCount < 2) return "";
+    const icons = Array.from(element.children);
+    if (!icons.every(icon => /^(i|span)$/.test(icon.localName) && !icon.childNodes.length) ||
+        element.textContent.trim()) return "";
+    const runs = [];
+    let firstGlyph;
+    let firstFont;
+    for (const icon of icons) {
+      const before = getComputedStyle(icon, "::before");
+      const glyph = before.content.match(/^"([\p{Co}\p{S}]\uFE0F?)"$/u)?.[1];
+      if (!glyph || before.display === "none" || before.visibility !== "visible" || before.opacity === "0" ||
+          getComputedStyle(icon).opacity === "0" || !icon.getBoundingClientRect().width) return "";
+      if (firstGlyph && (glyph !== firstGlyph || before.fontFamily !== firstFont)) return "";
+      firstGlyph = glyph;
+      firstFont = before.fontFamily;
+      if (runs.at(-1)?.color === before.color) runs.at(-1).count++;
+      else runs.push({ color: before.color, count: 1 });
+    }
+    const labelIds = (element.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean);
+    const label = labelIds.map(id => document.getElementById(id)?.textContent.trim()).filter(Boolean).join(" ") ||
+      element.getAttribute("aria-label") || element.title;
+    if (label) return label;
+    const symbol = /\p{Co}/u.test(firstGlyph) ? "icons" : `“${firstGlyph}” symbols`;
+    const colors = runs.map(run => `${run.count} × ${run.color}`).join(", ");
+    return `[Visual: ${icons.length} unlabeled ${symbol}. CSS colors in source order: ${colors}]`;
+  }
+
   function copyElement(element, parent) {
     if (element.matches("script, style, link, template, noscript")) return;
     const style = getComputedStyle(element);
     if (style.display === "none" || style.contentVisibility === "hidden") return;
     // A descendant can override inherited visibility:hidden.
     const visible = style.visibility !== "hidden" && style.visibility !== "collapse";
-    // DOM attributes record initial values. Read displayed form state from live controls.
-    if (visible && element instanceof HTMLSelectElement && !element.multiple && element.size <= 1) {
-      parent.append(element.selectedOptions[0]?.label || "");
-      return;
-    }
-    if (visible && element instanceof HTMLTextAreaElement) {
-      parent.append(element.value);
-      return;
-    }
-    if (visible && element instanceof HTMLInputElement) {
-      if (["checkbox", "radio"].includes(element.type)) parent.append(element.checked ? "[x]" : "[ ]");
-      else if (["text", "search", "tel", "url", "email", "number", "button", "submit"].includes(element.type)) {
-        parent.append(element.value);
-      }
-      return;
-    }
     const copy = visible ? snapshot.importNode(element, false) : snapshot.createDocumentFragment();
     if (visible) copy.removeAttribute("hidden"); // CSS can override the HTML attribute.
+    // HTML serialization normally records the initial control state.
+    if (visible && element instanceof HTMLInputElement) {
+      if (["hidden", "password", "file"].includes(element.type)) copy.removeAttribute("value");
+      else if (element.value || element.hasAttribute("value")) copy.setAttribute("value", element.value);
+      copy.toggleAttribute("checked", element.checked);
+      if (element.type === "checkbox") {
+        if (element.indeterminate) copy.setAttribute("aria-checked", "mixed");
+        else copy.removeAttribute("aria-checked");
+      }
+      if (element.type === "file" && element.files.length) {
+        copy.type = "text";
+        copy.setAttribute("value", Array.from(element.files, file => file.name).join(", "));
+      }
+    }
+    if (visible && element instanceof HTMLTextAreaElement) {
+      copy.textContent = element.value;
+      parent.append(copy);
+      return;
+    }
+    if (visible && element instanceof HTMLSelectElement) {
+      if (!element.multiple && element.size <= 1) {
+        const selected = element.selectedOptions[0];
+        if (selected) copy.append(new Option(selected.label, selected.value, true, true));
+      } else {
+        const list = snapshot.importNode(element, true);
+        const options = Array.from(list.options);
+        for (const [i, option] of Array.from(element.options).entries()) {
+          options[i].toggleAttribute("selected", option.selected);
+          const group = option.closest("optgroup");
+          if (getComputedStyle(option).display === "none" || (group && getComputedStyle(group).display === "none")) {
+            options[i].remove();
+          }
+        }
+        for (const group of list.querySelectorAll("optgroup")) {
+          if (!group.children.length) group.remove();
+        }
+        parent.append(list);
+        return;
+      }
+      parent.append(copy);
+      return;
+    }
+    if (visible && element.localName === "span" && style.display === "block" && element.closest("pre")) {
+      copy.setAttribute("data-web2md-code-line", "");
+    }
+    if (visible) {
+      const icons = describeIconGroup(element);
+      if (icons) {
+        copy.textContent = icons;
+        parent.append(copy);
+        return;
+      }
+    }
     if (visible && element instanceof HTMLImageElement && element.currentSrc) {
       copy.setAttribute("src", element.currentSrc);
       copy.removeAttribute("srcset");
@@ -658,6 +758,11 @@ function makeSafeFence(text) {
   return "`".repeat(len);
 }
 
+function fencedText(text, language) {
+  const fence = makeSafeFence(text);
+  return `${fence}${language}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
+}
+
 export function closeOpenCodeFence(text) {
   let fenceState = null;
   for (const line of text.split("\n")) {
@@ -701,12 +806,123 @@ function titleFromUrl(url) {
 }
 
 // === CONTENT PROCESSING ===
+function formControlText(control) {
+  let value = "";
+  if (control.localName === "select") {
+    if (control.multiple || control.size > 1) {
+      const lines = [];
+      let previousGroup;
+      for (const option of control.options) {
+        const group = option.closest("optgroup");
+        if (group?.label && group !== previousGroup) lines.push(group.label);
+        previousGroup = group;
+        const state = option.disabled || group?.disabled ? " (disabled)" : "";
+        lines.push(`${option.selected ? "[x]" : "[ ]"} ${option.label}${state}`);
+      }
+      value = lines.join("\n");
+    } else {
+      value = control.selectedOptions[0]?.label || "";
+    }
+  } else {
+    switch (control.type) {
+      case "password": break;
+      case "checkbox":
+      case "radio":
+        value = control.getAttribute("aria-checked") === "mixed" ? "[mixed]" : control.checked ? "[x]" : "[ ]";
+        break;
+      case "file": value = "No file chosen"; break;
+      case "image": value = control.alt; break;
+      case "submit": value = control.getAttribute("value") ?? "Submit"; break;
+      case "reset": value = control.getAttribute("value") ?? "Reset"; break;
+      case "range": value = `${control.value} (range ${control.min || "0"}–${control.max || "100"})`; break;
+      default: value = control.value;
+    }
+    if (!value && control.placeholder && control.type !== "password") value = `(placeholder: ${control.placeholder})`;
+  }
+  const state = [control.matches(":disabled") && "disabled", control.readOnly && "read-only"].filter(Boolean);
+  return [value, state.length && `(${state.join(", ")})`].filter(Boolean).join(" ");
+}
+
+function convertFormControls(body) {
+  const doc = body.ownerDocument;
+  for (const control of body.querySelectorAll("input, textarea, select")) {
+    const wrappingLabel = control.closest("label");
+    const label = control.labels?.[0];
+    const name = !label && (control.getAttribute("aria-label") || control.title);
+    const text = [name, formControlText(control)].filter(Boolean).join(" ");
+    if (wrappingLabel) {
+      // Wrapped labels often sit side by side with no separator in the HTML.
+      const field = doc.createElement("div");
+      field.append(...wrappingLabel.childNodes);
+      wrappingLabel.replaceWith(field);
+    } else if (label && (label.nextElementSibling === control || control.nextElementSibling === label)) {
+      const range = doc.createRange();
+      const labelFirst = label.nextElementSibling === control;
+      range.setStartBefore(labelFirst ? label : control);
+      range.setEndAfter(labelFirst ? control : label);
+      range.surroundContents(doc.createElement("div"));
+    }
+    const lines = text.split("\n");
+    const field = doc.createDocumentFragment();
+    for (const [i, line] of lines.entries()) {
+      if (i) field.append(doc.createElement("br"));
+      field.append(line);
+    }
+    // Keep the value separate from adjoining label text, including external labels.
+    control.replaceWith(doc.createTextNode(" "), field, doc.createTextNode(" "));
+  }
+}
+
+function htmlSearchSections(body) {
+  // Search what can be read. URLs, HTML attributes and Markdown punctuation
+  // would otherwise produce false matches or split words across inline elements.
+  const groups = [];
+  let group;
+  function append(text) {
+    if (!group) {
+      group = { heading: "_intro", level: 0, parts: [] };
+      groups.push(group);
+    }
+    group.parts.push(text);
+  }
+  function visit(node) {
+    if (node.nodeType === 3) return append(node.nodeValue);
+    if (node.nodeType !== 1) return;
+    const tag = node.localName;
+    if (/^h[1-6]$/.test(tag)) {
+      group = { heading: node.textContent.replace(/\u200b/g, "").replace(/\s+/g, " ").trim(), level: Number(tag[1]), parts: [] };
+      groups.push(group);
+      return;
+    }
+    if (tag === "pre") return append("\n" + preformattedText(node) + "\n");
+    if (tag === "img") return append(node.getAttribute("alt") || "");
+    const boundary = /^(address|article|aside|blockquote|br|button|caption|dd|div|dl|dt|fieldset|figcaption|figure|footer|form|header|hr|li|main|nav|p|section|td|th|tr)$/.test(tag);
+    if (boundary) append("\n");
+    const previous = group;
+    for (const child of node.childNodes) visit(child);
+    if (boundary) append("\n");
+    if (node.matches(LANDMARK)) group = previous;
+  }
+  if (body) visit(body);
+  return groups.map(({ heading, level, parts }) => ({
+    heading, level, content: parts.join("").replace(/\s+/g, " ").trim(),
+  })).filter(s => s.content || (s.heading && s.level));
+}
+
 export function extractContent(html, url, contentType = "text/html") {
   const dom = new JSDOM(html, { url, contentType: contentType || "text/html" });
   try {
     const doc = dom.window.document;
     const body = doc.body;
-    for (const node of body?.querySelectorAll('script, style, link, template, [hidden], input[type="hidden"]') || []) {
+    // A closed select displays its selected label even when that option is hidden
+    // from the menu. Capture it before pruning hidden elements from static HTML.
+    for (const select of body?.querySelectorAll("select:not([multiple])") || []) {
+      if (select.size > 1) continue;
+      const selected = select.selectedOptions[0];
+      select.replaceChildren();
+      if (selected) select.append(new dom.window.Option(selected.label, selected.value, true, true));
+    }
+    for (const node of body?.querySelectorAll('script, style, link, template, datalist, [hidden], input[type="hidden"]') || []) {
       node.remove();
     }
     for (const node of body?.querySelectorAll("[style]") || []) {
@@ -726,6 +942,12 @@ export function extractContent(html, url, contentType = "text/html") {
       link.textContent = frame.title || link.href;
       frame.replaceWith(link);
     }
+    if (body) convertFormControls(body);
+    for (const icon of body?.querySelectorAll('a[aria-label], button[aria-label], [role="img"][aria-label]') || []) {
+      if (!icon.textContent.trim() && !icon.querySelector("img[alt]:not([alt=''])")) {
+        icon.append(doc.createTextNode(icon.getAttribute("aria-label")));
+      }
+    }
 
     // Readability can select a single article and discard sibling sections, tables
     // or callouts. Use its metadata while converting the actual body in document order.
@@ -733,6 +955,7 @@ export function extractContent(html, url, contentType = "text/html") {
     return {
       title: doc.title || body?.querySelector("h1")?.textContent.trim() || article?.title || titleFromUrl(url),
       content: body?.innerHTML || "",
+      searchSections: htmlSearchSections(body),
       byline: article?.byline,
     };
   } finally {
@@ -748,17 +971,32 @@ function convertHtmlDocument(html) {
   // Lists and block quotes add prefixes to ATX headings. Track actual heading
   // elements through conversion so the outline agrees with the browser, even there.
   const prefix = `\uE000${randomBytes(12).toString("hex")}:`;
-  const marker = new RegExp(prefix + "(\\d+)\uE001");
-  const headings = [];
-  const marked = createTurndown((level, heading, headingMarkdown) => {
-    const index = headings.push({ level, heading, headingMarkdown }) - 1;
-    return `${prefix}${index}\uE001`;
-  }).turndown(html);
-  const sections = parseIntoSections(marked, line => {
-    const match = marker.exec(line);
-    return match && headings[Number(match[1])];
-  });
-  return { markdown: marked.replace(new RegExp(marker.source, "g"), ""), sections };
+  const marker = new RegExp(prefix + "(\\d+)\uE001", "g");
+  const marks = [];
+  const addMark = item => `${prefix}${marks.push(item) - 1}\uE001`;
+  const marked = createTurndown(
+    (level, heading, landmark) => addMark({ level, heading, landmark }),
+    landmark => addMark({ landmark })
+  ).turndown(html);
+  const headingLines = new Map();
+  const landmarkEnds = new Map();
+  let offset = 0;
+  const markdown = marked.split("\n").map((line, index) => {
+    let removed = 0;
+    const clean = line.replace(marker, (match, id, column) => {
+      const item = marks[id];
+      if (item.level) headingLines.set(index, item);
+      else landmarkEnds.set(item.landmark, offset + column - removed);
+      removed += match.length;
+      return "";
+    });
+    offset += clean.length + 1;
+    return clean;
+  }).join("\n");
+  for (const [line, { level, heading, landmark }] of headingLines) {
+    headingLines.set(line, { level, heading, end: landmarkEnds.get(landmark) });
+  }
+  return { markdown, sections: parseIntoSections(markdown, headingLines) };
 }
 
 function formatNonHtml(body, contentKind, url) {
@@ -767,16 +1005,15 @@ function formatNonHtml(body, contentKind, url) {
 
   if (contentKind === "json") {
     // A JSON.parse/stringify round trip rounds large integers and drops duplicate keys.
-    const fence = makeSafeFence(normalized);
     return {
       title: fallbackTitle,
-      markdown: normalized.trim() ? `${fence}json\n${normalized}${normalized.endsWith("\n") ? "" : "\n"}${fence}` : "",
+      markdown: normalized.trim() ? fencedText(normalized, "json") : "",
       byline: undefined,
     };
   }
 
   return {
-    title: extractFirstH1(normalized) || fallbackTitle,
+    title: (contentKind === "markdown" && extractFirstH1(normalized)) || fallbackTitle,
     markdown: normalized,
     byline: undefined,
   };
@@ -797,16 +1034,18 @@ function finalizeSection(section) {
   };
 }
 
-export function parseIntoSections(markdown, htmlHeading) {
-  const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
+export function parseIntoSections(markdown, htmlHeadings) {
+  const normalized = markdown.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
   const sections = [];
-  let currentSection = { heading: "_intro", level: 0, content: [] };
+  let currentSection = { heading: "_intro", level: 0, start: 0, content: [] };
   let fenceState = null;
+  let offset = 0;
 
-  for (const line of lines) {
+  for (const [index, line] of lines.entries()) {
     let heading;
-    if (htmlHeading) {
-      heading = htmlHeading(line);
+    if (htmlHeadings) {
+      heading = htmlHeadings.get(index);
     } else {
       const nextFence = updateFenceState(line, fenceState);
       const inCode = fenceState !== null || nextFence !== null;
@@ -820,10 +1059,11 @@ export function parseIntoSections(markdown, htmlHeading) {
       if (hasContent || currentSection.level !== 0) {
         sections.push(finalizeSection(currentSection));
       }
-      currentSection = { ...heading, content: [] };
+      currentSection = { ...heading, start: offset, content: [] };
     } else {
       currentSection.content.push(line);
     }
+    offset += line.length + 1;
   }
 
   const hasTrailingContent = currentSection.content.join("\n").trim().length > 0;
@@ -831,6 +1071,17 @@ export function parseIntoSections(markdown, htmlHeading) {
     sections.push(finalizeSection(currentSection));
   }
 
+  // A section includes its subheadings and stops at the next peer or ancestor.
+  // Search uses the direct body above so it can identify the precise matching heading.
+  const ancestors = [];
+  for (const section of sections) {
+    while (ancestors.length && (ancestors.at(-1).level === 0 || ancestors.at(-1).level >= section.level)) {
+      const previous = ancestors.pop();
+      previous.end = Math.min(previous.end, section.start);
+    }
+    section.end ??= normalized.length;
+    ancestors.push(section);
+  }
   return sections;
 }
 
@@ -844,18 +1095,22 @@ async function executeFetchAndParse(validUrl, renderJs) {
   let byline;
   let markdown;
   let sections;
+  let searchSections;
 
   if (fetched.contentKind === "html") {
     const extracted = extractContent(fetched.body, fetched.finalUrl, renderJs ? "text/html" : fetched.contentType);
     title = extracted.title;
     byline = extracted.byline;
+    searchSections = extracted.searchSections;
     ({ markdown, sections } = convertHtmlDocument(extracted.content));
   } else {
     const formatted = formatNonHtml(fetched.body, fetched.contentKind, fetched.finalUrl || validUrl);
     title = formatted.title;
     byline = formatted.byline;
     markdown = formatted.markdown;
-    sections = parseIntoSections(markdown);
+    sections = fetched.contentKind === "text"
+      ? [{ heading: "_intro", level: 0, start: 0, end: markdown.length, content: markdown, tokens: Math.ceil(markdown.length / CHARS_PER_TOKEN) }]
+      : parseIntoSections(markdown);
   }
 
   if (!markdown || markdown.trim().length === 0) {
@@ -866,10 +1121,12 @@ async function executeFetchAndParse(validUrl, renderJs) {
 
   return {
     finalUrl: fetched.finalUrl,
+    contentKind: fetched.contentKind,
     title,
     byline,
     markdown,
     sections,
+    searchSections,
     totalTokens,
     fetchMethod: renderJs ? "playwright" : "simple",
     fetchedAt: new Date().toISOString(),
@@ -928,11 +1185,11 @@ export async function getOutline(url, renderJs = true, refresh = false) {
   const outline = data.sections.map((s) => ({
     heading: s.heading,
     level: s.level,
-    tokens: s.tokens,
+    tokens: Math.ceil((s.end - s.start) / CHARS_PER_TOKEN),
   }));
 
   const outlineText = outline
-    .map((s) => `${"  ".repeat(Math.max(0, s.level - 1))}- ${s.heading} (~${s.tokens} tokens)`)
+    .map((s) => `${"  ".repeat(Math.max(0, s.level - 1))}- ${markdownLabel(s.heading)} (~${s.tokens} tokens)`)
     .join("\n");
 
   return {
@@ -953,11 +1210,11 @@ export async function getSection(url, headings, renderJs = true, refresh = false
     .filter(Boolean);
   const headingLower = headingList.map((h) => h.toLowerCase());
 
-  const matched = data.sections.filter(
-    (s) =>
-      headingLower.some((h) => s.heading.toLowerCase() === h) ||
-      headingLower.some((h) => s.heading.toLowerCase().includes(h))
-  );
+  const matched = [];
+  for (const section of data.sections) {
+    if (matched.length && section.start < matched.at(-1).end) continue;
+    if (headingLower.some(h => section.heading.toLowerCase().includes(h))) matched.push(section);
+  }
 
   if (matched.length === 0) {
     return {
@@ -967,8 +1224,8 @@ export async function getSection(url, headings, renderJs = true, refresh = false
     };
   }
 
-  const content = matched
-    .map((s) => s.level ? `${"#".repeat(s.level)} ${s.headingMarkdown || s.heading}\n\n${s.content}` : s.content)
+  const content = data.contentKind === "text" ? fencedText(data.markdown, "text") : matched
+    .map(s => data.markdown.slice(s.start, s.end).replace(/\n+$/, ""))
     .join("\n\n---\n\n");
 
   return {
@@ -990,7 +1247,8 @@ export async function getContent(
 ) {
   const data = await fetchAndParse(url, renderJs, refresh);
 
-  let content = `# ${data.title}\n\n${sourceLine(data)}\n\n${data.markdown}`;
+  const body = data.contentKind === "text" ? fencedText(data.markdown, "text") : data.markdown;
+  let content = `# ${markdownLabel(data.title)}\n\n${sourceLine(data)}\n\n${body}`;
   const actualTokens = Math.ceil(content.length / CHARS_PER_TOKEN);
 
   if (actualTokens > maxTokens) {
@@ -1026,7 +1284,8 @@ export async function searchInPage(url, query, renderJs = true, refresh = false)
   const pattern = new RegExp(trimmedQuery.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
   const allMatches = [];
 
-  for (const s of data.sections) {
+  const excerptTextFor = data.searchSections || data.contentKind === "text" ? escapeMarkdownText : text => text;
+  for (const s of data.searchSections || data.sections) {
     const headingMatches = s.level > 0 && s.heading.toLowerCase().includes(queryLower);
     const excerpts = [];
     let excerptEnd = 0;
@@ -1040,7 +1299,7 @@ export async function searchInPage(url, query, renderJs = true, refresh = false)
       }
       const start = Math.max(Math.min(match.index, excerptEnd), match.index - EXCERPT_RADIUS);
       excerptEnd = Math.min(s.content.length, matchEnd + EXCERPT_RADIUS);
-      excerpts.push((start > 0 ? "..." : "") + s.content.slice(start, excerptEnd) +
+      excerpts.push((start > 0 ? "..." : "") + excerptTextFor(s.content.slice(start, excerptEnd)) +
         (excerptEnd < s.content.length ? "..." : ""));
     }
 
@@ -1054,7 +1313,7 @@ export async function searchInPage(url, query, renderJs = true, refresh = false)
       }
     } else if (s.content.length > 0) {
       const preview = s.content.slice(0, EXCERPT_RADIUS * 2);
-      excerptText = preview + (s.content.length > preview.length ? "..." : "");
+      excerptText = excerptTextFor(preview) + (s.content.length > preview.length ? "..." : "");
     } else {
       excerptText = "*(matched in section heading)*";
     }
@@ -1135,7 +1394,7 @@ export function createServer() {
     async ({ url, render_js, refresh }) =>
       runTool(async () => {
         const result = await getOutline(url, render_js, refresh);
-        const text = `# ${result.title}\n\n${result.source}\nTotal: ~${result.totalTokens} tokens | ${result.sectionCount} sections | ${result.fromCache ? "cached" : "fresh fetch"}\n\n## Outline\n\n${result.outline}`;
+        const text = `# ${markdownLabel(result.title)}\n\n${result.source}\nTotal: ~${result.totalTokens} tokens | ${result.sectionCount} sections | ${result.fromCache ? "cached" : "fresh fetch"}\n\n## Outline\n\n${result.outline}`;
         return { content: [{ type: "text", text: wrapExternalContent(text) }] };
       })
   );
@@ -1145,7 +1404,7 @@ export function createServer() {
     "web_section",
     {
       description:
-        "Get specific section(s) of a webpage by heading name. Use after web_outline to fetch only what you need. Supports partial heading matches.",
+        "Get a heading and all its subsections up to the next peer heading. Supports partial names and multiple headings. Overlapping selections are returned once.",
       inputSchema: {
         url: z.string().trim().min(1).describe("URL to fetch"),
         headings: z
@@ -1163,10 +1422,10 @@ export function createServer() {
       runTool(async () => {
         const result = await getSection(url, headings, render_js, refresh);
         if (result.error) {
-          const text = `Error: ${result.error}\n\n${result.source}\n\nAvailable sections:\n${result.availableSections.map((s) => `- ${s}`).join("\n")}`;
+          const text = `Error: ${markdownLabel(result.error)}\n\n${result.source}\n\nAvailable sections:\n${result.availableSections.map(s => `- ${markdownLabel(s)}`).join("\n")}`;
           return { isError: true, content: [{ type: "text", text: wrapExternalContent(text) }] };
         }
-        const text = `# ${result.title}\n\n${result.source} | ${result.sectionsReturned} section(s) | ~${result.tokens} tokens | ${result.fromCache ? "cached" : "fresh"}\n\n---\n\n${result.content}`;
+        const text = `# ${markdownLabel(result.title)}\n\n${result.source} | ${result.sectionsReturned} section(s) | ~${result.tokens} tokens | ${result.fromCache ? "cached" : "fresh"}\n\n---\n\n${result.content}`;
         return { content: [{ type: "text", text: wrapExternalContent(text, true) }] };
       })
   );
@@ -1222,13 +1481,13 @@ export function createServer() {
       runTool(async () => {
         const result = await searchInPage(url, query, render_js, refresh);
         if (result.matches.length === 0) {
-          const text = `No matches for "${result.query}" in ${result.title}\n\n${result.source}`;
+          const text = `No matches for "${markdownLabel(result.query)}" in ${markdownLabel(result.title)}\n\n${result.source}`;
           return { content: [{ type: "text", text: wrapExternalContent(text) }] };
         }
         const suffix = result.truncatedSections
           ? `\n\n---\n*[Showing first ${result.returnedCount} of ${result.matchCount} matching sections. Refine your query for narrower results.]*`
           : "";
-        const text = `# Search: "${result.query}" in ${result.title}\n\n${result.source}\n${result.matchCount} matching section(s) | ${result.fromCache ? "cached" : "fresh"}\n\n${result.matches.map((m) => `## ${m.heading}\n\n${m.excerpt}`).join("\n\n---\n\n")}${suffix}`;
+        const text = `# Search: "${markdownLabel(result.query)}" in ${markdownLabel(result.title)}\n\n${result.source}\n${result.matchCount} matching section(s) | ${result.fromCache ? "cached" : "fresh"}\n\n${result.matches.map(m => `## ${markdownLabel(m.heading)}\n\n${m.excerpt}`).join("\n\n---\n\n")}${suffix}`;
         return { content: [{ type: "text", text: wrapExternalContent(text, true) }] };
       })
   );

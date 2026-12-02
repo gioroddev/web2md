@@ -221,7 +221,7 @@ mcp__web2md__web_section url="..." headings=["Parameters", "Returns"]
 mcp__web2md__web_search url="https://react.dev/reference/react/useState" query="initializer function"
 ```
 
-Returns matching sections with context excerpts.
+For HTML pages, search matches the displayed words and text alternatives, including words split across inline formatting. Results include the matching heading and surrounding text.
 
 ### `web_content` — Full page (with cap)
 
@@ -242,11 +242,15 @@ All tools support:
 
 ## What a crawl captures
 
-By default, web2md opens the URL in a fresh Chromium session, follows redirects, and captures the rendered document. It uses the page's visibility styles and includes text in open shadow roots, current text-field values, and selected dropdown labels. Headings in the outline use their display text. Content and sections retain the links, code, notes, and table cells from the page. Tables with spanning cells or other structures that GFM cannot express are included as HTML.
+By default, web2md opens the URL in a fresh Chromium session, follows redirects, and captures the rendered document. It uses the page's visibility styles and includes text in open shadow roots. Form entries include their labels, current values, selections, and checked states. Empty fields can show a labeled placeholder. Password values are omitted.
 
-The result represents the page state reached by that navigation. Signing in, clicking a tab, scrolling to load more records, or choosing a different viewport can reveal other content. Embedded frames are linked by URL. Images use their links or alt text. Data drawn on a canvas or in a video requires a text alternative to appear in the crawl. `web_content` marks truncation at the requested token budget.
+Headings in the outline use their display text. Selecting a heading returns its subsections up to the next heading at the same or a higher level, within the enclosing article or main content. The outline estimates the size of that whole selection. A request for overlapping headings returns the shared content once.
 
-Static mode (`render_js=false`) reads the HTTP response with a 30-second timeout. Raw Markdown, text, and JSON retain their source text and numeric precision. The tools return an error for a failed render, an incomplete or unsuccessful HTTP response, unsupported media, an empty extraction, or a main document over 10 MiB. The size limit applies to decoded document bytes and the rendered HTML snapshot.
+Code blocks keep their line breaks and indentation. Tables with spanning cells, lists, or other structures that GitHub Flavored Markdown cannot express are included as HTML.
+
+The result represents the page state reached by that navigation. Signing in, clicking a tab, scrolling to load more records, or choosing a different viewport can reveal other content. Embedded frames are linked by URL. Images use their links or alt text. For a row of identical icon-font glyphs, the browser uses the publisher's label when available. An unlabeled row can report the observed icon count and CSS colors. Assigning those colors a meaning, such as a rating, requires a text alternative. Canvas and video also require text alternatives. `web_content` marks truncation at the requested token budget.
+
+Static mode (`render_js=false`) reads the HTTP response with a 30-second timeout. Plain text uses a fenced block so columns, indentation, and literal markup survive Markdown rendering. Markdown documents retain their structure, including files served as `text/plain` with a `.md` or `.markdown` extension. JSON retains the original numbers and keys. The tools return an error for a failed render, an incomplete or unsuccessful HTTP response, unsupported media, an empty extraction, or a main document over 10 MiB. The size limit applies to decoded document bytes and the rendered HTML snapshot.
 
 ## Cache
 

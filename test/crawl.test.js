@@ -9,7 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   EmptyContentError, HttpError, ResponseTooLargeError, UnsupportedContentTypeError, fetchAndParse, fetchWithPlaywright,
-  getContent, getSection,
+  getContent, getSection, getOutline, searchInPage,
 } from "../server.js";
 
 let origin;
@@ -281,4 +281,134 @@ it("keeps captions, spanning cells and literal pipes together with their data", 
   assert.match(result.markdown, /<caption>Fares in euros<\/caption>/);
   assert.match(result.markdown, /<th colspan="2">Rail<\/th>/);
   assert.match(result.markdown, /<tr><td>A \| B<\/td><td>€12<\/td><\/tr>/);
+});
+
+it("returns complete heading subtrees once and respects the article boundary", async () => {
+  const url = serve("/registry", "text/html", `<p>Notice</p><main><h1>Registry</h1>
+    <article><h2>Codes</h2><h3>Reference</h3><p>RFC 9110</p><h3>Formats</h3>
+    <table><tr><th>Code</th><th>Reason</th></tr><tr><td>200</td><td>OK</td></tr></table></article>
+    <aside>Outside the article</aside><article><h2>Other</h2><h3>Reference</h3><p>Second reference</p></article>
+    </main><footer>Registry footer</footer>`);
+  const parent = await getSection(url, ["Codes", "Formats"], false);
+  assert.equal(parent.sectionsReturned, 1);
+  assert.match(parent.content, /## Codes[\s\S]*### Reference[\s\S]*RFC 9110[\s\S]*### Formats[\s\S]*\| 200 \| OK \|$/);
+  assert.doesNotMatch(parent.content, /Outside|Other|footer/);
+  const both = await getSection(url, "Reference", false);
+  assert.equal(both.sectionsReturned, 2);
+  assert.match(both.content, /RFC 9110[\s\S]*Second reference$/);
+  assert.doesNotMatch(both.content, /Formats|footer/);
+  assert.equal((await getSection(url, "_intro", false)).content, "Notice");
+  const outline = await getOutline(url, false);
+  assert.ok(outline.outline.includes(`- Codes (~${parent.tokens} tokens)`));
+  assert.match((await getContent(url, 1000, false)).content, /Registry footer/);
+});
+
+it("preserves literal HTML and markup characters in MCP titles, outlines, search and body text", async t => {
+  const url = serve("/tags", "text/html", `<title>&lt;table&gt; &amp;amp; *guide*</title>
+    <main><h1>About &lt;table&gt;</h1><p>Literal &lt;table&gt; and R&amp;D at x&lt;y.</p>
+    <pre><code>&lt;table&gt;</code></pre><table><tr><th>A</th></tr><tr><td>B</td></tr></table></main>`);
+  const client = await connectClient();
+  t.after(() => client.close());
+  for (const [name, args] of [
+    ["web_content", {}], ["web_outline", {}], ["web_section", {headings: "About <table>"}], ["web_search", {query: "<table>"}],
+  ]) {
+    const result = await client.callTool({ name, arguments: { url, render_js: false, ...args } });
+    assert.ok(!result.isError, name);
+    const text = result.content[0].text;
+    assert.ok(text.includes("&lt;table&gt; &amp;amp; \\*guide\\*"), name);
+    if (name === "web_content" || name === "web_section") {
+      assert.match(text, /Literal &lt;table&gt; and R&amp;D at x&lt;y\./);
+      assert.ok(text.includes("```\n<table>\n```"));
+    }
+    if (name === "web_outline") assert.match(text, /- About &lt;table&gt;/);
+  }
+});
+
+it("searches visible words across inline markup and excludes link URLs and table attributes", async () => {
+  const url = serve("/search", "text/html", `<article><h1>Guide</h1><h2>Technical summary</h2>
+    <table><tr><th scope="row">Fish &amp; Chips</th><td><a href="/private-format-key">sea<b>food</b></a></td></tr></table>
+    </article><footer>Customer service</footer>`);
+  for (const term of ['scope="row"', "private-format-key", "amp;"]) {
+    assert.equal((await searchInPage(url, term, false)).matchCount, 0);
+  }
+  for (const term of ["Fish & Chips", "seafood"]) {
+    const result = await searchInPage(url, term, false);
+    assert.deepEqual(result.matches.map(m => m.heading), ["Technical summary"]);
+    assert.match(result.matches[0].excerpt, /Fish &amp; Chips seafood/);
+  }
+  const footer = await searchInPage(url, "Customer service", false);
+  assert.equal(footer.matchCount, 1);
+  assert.notEqual(footer.matches[0].heading, "Technical summary");
+});
+
+it("keeps highlighted lines, blank lines, indentation and standalone preformatted text", async () => {
+  const fenced = "```";
+  const url = serve("/code-lines", "text/html", `<style>.line {display:block}</style><main>
+    <pre class="language-js"><code><div><span>first();</span><br></div><div><br></div><div>  second();<br></div></code></pre>
+    <pre>100 Continue\n200 OK\n  201 Created</pre>
+    <div class="highlight-source-shell"><pre>echo '${fenced}'\n\tfinish</pre></div>
+    <pre><code><span class="line">this</span><span class="line">that</span></code></pre></main>`);
+  for (const render of [true, false]) {
+    const { markdown } = await fetchAndParse(url, render);
+    assert.ok(markdown.includes(`${fenced}js\nfirst();\n\n  second();\n${fenced}`));
+    assert.ok(markdown.includes(`${fenced}\n100 Continue\n200 OK\n  201 Created\n${fenced}`));
+    assert.ok(markdown.includes("````shell\necho '```'\n\tfinish\n````"));
+    if (render) assert.ok(markdown.includes(`${fenced}\nthis\nthat\n${fenced}`));
+  }
+});
+
+it("reports visible form values, hints and separate labels in rendered and static documents", async () => {
+  const url = serve("/controls", "text/html", `<form>
+    <label>Color <input type="color" value="#563d7c"></label><label>Volume <input type="range" min="0" max="10" value="3"></label>
+    <label for="town">City</label><input id="town" placeholder="Type a city" disabled>
+    <label for="zip">ZIP</label><input id="zip" value="00123" readonly>
+    <label>Comments<textarea>Line one\nLine two</textarea></label>
+    <label>Upload <input type="file"></label><label><input type="checkbox" checked> Active</label>
+    <label>Plan <select><option>Monthly</option><option>Annual</option></select></label>
+    <label>Account <select><option hidden selected>Choose an account</option><option>Premium</option></select></label>
+    <label>Zones <select multiple><optgroup label="North"><option selected>A1</option><option disabled>A2</option></optgroup></select></label>
+    <label>Code <input type="password" value="do-not-disclose"></label><input type="hidden" value="invisible-record">
+    <input list="cities" aria-label="City search"><datalist id="cities"><option>Undisplayed city</option></datalist>
+    <button aria-label="Previous page"><svg></svg></button>
+    <script>document.querySelector('[type=range]').value='7';document.querySelector('select').selectedIndex=1;</script></form>`);
+  for (const render of [false, true]) {
+    const { markdown } = await fetchAndParse(url, render);
+    assert.ok(markdown.includes(`Color #563d7c\n\nVolume ${render ? 7 : 3} (range 0–10)`));
+    assert.match(markdown, /City \(placeholder: Type a city\) \(disabled\)\n\nZIP 00123 \(read-only\)/);
+    assert.match(markdown, /Comments Line one {2}\nLine two/);
+    assert.match(markdown, /Upload No file chosen/);
+    assert.ok(markdown.includes("\\[x\\] Active"));
+    assert.ok(markdown.includes(`Plan ${render ? "Annual" : "Monthly"}`));
+    assert.match(markdown, /Account Choose an account/);
+    assert.doesNotMatch(markdown, /Premium/);
+    assert.ok(markdown.includes("Zones North  \n\\[x\\] A1  \n\\[ \\] A2 (disabled)"));
+    assert.match(markdown, /City search/);
+    assert.match(markdown, /Previous page/);
+    assert.doesNotMatch(markdown, /do-not-disclose|invisible-record|Undisplayed city/);
+  }
+});
+
+it("uses a publisher's icon label and describes the observed colors of an unlabeled glyph row", async () => {
+  const url = serve("/indicators", "text/html", `<style>
+    i::before {content:"\\f005";color:rgb(230,206,49)} i:last-child::before {color:rgb(203,203,203)}
+    </style><main><h1>Indicators</h1><p><i></i><i></i><i></i></p>
+    <p aria-label="Two seats available"><i></i><i></i><i></i></p></main>`);
+  const { markdown } = await fetchAndParse(url);
+  assert.match(markdown, /3 unlabeled icons\. CSS colors in source order: 2 × rgb\(230, 206, 49\), 1 × rgb\(203, 203, 203\)/);
+  assert.equal(markdown.match(/unlabeled icons/g).length, 1);
+  assert.match(markdown, /Two seats available/);
+  assert.doesNotMatch(markdown, /rating|stars/i);
+});
+
+it("keeps fixed-width plain text literal and recognizes explicitly named Markdown documents", async () => {
+  const text = "Code     Result\n200      OK\n# a literal comment\n<table>   &amp;\n```\n";
+  const url = serve("/registry.txt", "text/plain", text);
+  const guide = serve("/guide.md", "text/plain", "# Guide\n\n## Setup\n\nInstructions");
+  for (const render of [false, true]) {
+    const content = await getContent(url, 1000, render);
+    assert.ok(content.content.endsWith("````text\n" + text + "````"));
+    assert.ok((await getSection(url, "_intro", render)).content.endsWith("````text\n" + text + "````"));
+    assert.equal((await getOutline(url, render)).sectionCount, 1);
+    assert.equal((await getSection(guide, "Setup", render)).content, "## Setup\n\nInstructions");
+  }
 });
