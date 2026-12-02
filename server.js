@@ -355,7 +355,13 @@ function createTurndown(markHeading, markEnd) {
   td.addRule("multiLineLinkLabel", {
     filter: node => node.nodeName === "A" && node.getAttribute("href") &&
       node.querySelector("div, p, br") && !node.querySelector("h1, h2, h3, h4, h5, h6, pre, table, ol, ul, blockquote"),
-    replacement: (content, node) => td.options.rules.inlineLink.replacement(content.replace(/\s*\n\s*/g, " ").trim(), node),
+    replacement: (content, node) => {
+      const label = content.replace(/\s*\n\s*/g, " ").trim();
+      // Turndown's whitespace pass can remove the gap between adjacent links
+      // when their captions contain block elements. Keep the actions distinct.
+      const gap = node.previousSibling?.nodeName === "A" ? " " : "";
+      return gap + td.options.rules.inlineLink.replacement(label, node);
+    },
   });
   td.addRule("disclosures", {
     filter: ["details", "summary"],

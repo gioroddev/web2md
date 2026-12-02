@@ -412,6 +412,7 @@ it("preserves separated dashboard labels, named actions, visible frames and togg
     <a href="/report"><svg width="20" height="20"><path d="M0 0h12v12Z"/></svg><span class="transparent">Open report</span></a>
     <a href="/home" aria-label="Go home"><svg aria-label="Brand" width="18" height="18"></svg></a>
     <a href="/contact"><div>Contact</div><div>our team</div></a>
+    <nav><a href="/previous" style="display:inline-block;margin-right:10px"><div>Previous</div></a><a href="/next" style="position:relative;display:inline-block"><div>Next</div><div style="position:absolute;inset:0">Next</div></a></nav>
     <div style="display:flex"><button aria-pressed="false">Monthly</button><button aria-pressed="true">Annual</button></div>
     <button role="tab" aria-selected="true">Overview</button>
     <details open><summary>One section</summary><p>First item</p></details><details><summary>Next section</summary><p>Closed item</p></details>
@@ -426,6 +427,7 @@ it("preserves separated dashboard labels, named actions, visible frames and togg
   assert.ok(markdown.includes(`[Open report](${origin}/report)`));
   assert.ok(markdown.includes(`[Go home](${origin}/home)`));
   assert.ok(markdown.includes(`[Contact our team](${origin}/contact)`));
+  assert.ok(markdown.includes(`[Previous](${origin}/previous) [Next](${origin}/next)`));
   assert.match(markdown, /Monthly \(not pressed\) Annual \(pressed\)/);
   assert.match(markdown, /Overview \(selected\)/);
   assert.match(markdown, /One section\n\nFirst item\n\nNext section/);

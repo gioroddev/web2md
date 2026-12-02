@@ -200,10 +200,21 @@ export function snapshotRenderedDocument(limit) {
     return `[Visual: ${icons.length} unlabeled ${symbol}. CSS colors in source order: ${colors}]`;
   }
 
+  function isDuplicateOverlay(element, style) {
+    if (style.position !== "absolute" || !element.closest("a, button") || !(element instanceof HTMLElement)) return false;
+    const sibling = element.previousElementSibling;
+    if (!(sibling instanceof HTMLElement) || element.querySelector("a, button, img, input, svg") ||
+        !sibling.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    const text = element.innerText.trim();
+    if (!text || sibling.innerText.trim() !== text) return false;
+    const a = element.getBoundingClientRect(), b = sibling.getBoundingClientRect();
+    return a.width > 0 && a.height > 0 && ["top", "bottom", "left", "right"].every(edge => Math.abs(a[edge] - b[edge]) <= 1);
+  }
+
   function copyElement(element, parent) {
     if (element.matches("script, style, link, template, noscript")) return;
     const style = getComputedStyle(element);
-    if (style.display === "none" || style.contentVisibility === "hidden" || style.opacity === "0") return;
+    if (style.display === "none" || style.contentVisibility === "hidden" || style.opacity === "0" || isDuplicateOverlay(element, style)) return;
     // A descendant can override inherited visibility:hidden.
     const visible = style.visibility !== "hidden" && style.visibility !== "collapse";
     if (visible && element instanceof SVGSVGElement && !element.ownerSVGElement) {
@@ -290,7 +301,9 @@ export function snapshotRenderedDocument(limit) {
       const assigned = element.assignedNodes({ flatten: true });
       if (assigned.length) children = assigned;
     }
-    const layoutItems = /flex|grid/.test(style.display) && !element.closest("pre, code, svg");
+    const literalLayout = element.closest("pre, code, svg");
+    const layoutItems = /flex|grid/.test(style.display);
+    const controls = "button, input, select, a[href], [role=tab], [role=option]";
     let previous;
     for (const child of children) {
       const last = copy.lastChild;
@@ -303,7 +316,12 @@ export function snapshotRenderedDocument(limit) {
         }
         copy.append(text);
       }
-      if (!layoutItems || last === copy.lastChild || (child.nodeType === Node.TEXT_NODE && !child.data.trim())) continue;
+      if (literalLayout || last === copy.lastChild || (child.nodeType === Node.TEXT_NODE && !child.data.trim())) continue;
+      const control = child.nodeType === Node.ELEMENT_NODE && child.matches(controls);
+      if (!layoutItems && !control) {
+        previous = undefined;
+        continue;
+      }
       const range = document.createRange();
       range.selectNodeContents(child);
       const rect = child.nodeType === Node.TEXT_NODE ? range.getBoundingClientRect() : child.getBoundingClientRect();
@@ -311,13 +329,12 @@ export function snapshotRenderedDocument(limit) {
       // Markdown already separates block elements. Inline labels need the
       // spaces or line breaks supplied by the layout rather than by the HTML.
       const block = /^(address|article|aside|blockquote|div|dl|fieldset|figure|footer|form|h[1-6]|header|li|main|nav|ol|p|section|table|ul)$/.test(child.localName);
-      const control = child.nodeType === Node.ELEMENT_NODE && child.matches("button, input, select, a[href], [role=tab], [role=option]");
       const group = child.nodeType === Node.ELEMENT_NODE && /flex|grid/.test(getComputedStyle(child).display);
       if (previous && !block && !previous.block) {
         const box = previous.rect;
         const newLine = rect.top >= box.bottom - 0.5 || rect.bottom <= box.top + 0.5;
         const gap = rect.left > box.right + 0.5 || rect.right < box.left - 0.5;
-        if (newLine || gap || (control && previous.control) || (group && previous.group)) {
+        if (newLine || gap || (layoutItems && ((control && previous.control) || (group && previous.group)))) {
           const separator = newLine && !element.closest("a") ? snapshot.createElement("br") : snapshot.createTextNode(" ");
           copy.insertBefore(separator, last ? last.nextSibling : copy.firstChild);
         }
