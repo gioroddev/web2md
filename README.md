@@ -246,7 +246,9 @@ By default, web2md opens the URL in a fresh Chromium session, follows redirects,
 
 Headings in the outline use their display text. Selecting a heading returns its subsections up to the next heading at the same or a higher level, within the enclosing article or main content. The outline estimates the size of that whole selection. A request for overlapping headings returns the shared content once.
 
-Code blocks keep their line breaks and indentation. Tables with spanning cells, lists, or other structures that GitHub Flavored Markdown cannot express are included as HTML.
+Code blocks keep their line breaks and indentation. Tables with spanning cells, lists, or other structures that GitHub Flavored Markdown cannot express are included as HTML. Sized images also use HTML so a high-resolution logo displayed as an icon keeps its displayed dimensions.
+
+Chromium briefly scrolls to up to six laid-out, transparent, offscreen heading positions so the site can reveal those sections, then restores the initial scroll position. Rendered SVG charts keep their visible text labels. For supported Plotly pie slices, bars and scatter markers, web2md also includes the plotted values in tables, grouped by series. Values come from the marks drawn in the captured view. Other charts depend on the labels, descriptions or data tables the publisher provides. Controls with explicit selected or pressed states include those states in the text.
 
 The result represents the page state reached by that navigation. Signing in, clicking a tab, scrolling to load more records, or choosing a different viewport can reveal other content. Embedded frames are linked by URL. Images use their links or alt text. For a row of identical icon-font glyphs, the browser uses the publisher's label when available. An unlabeled row can report the observed icon count and CSS colors. Assigning those colors a meaning, such as a rating, requires a text alternative. Canvas and video also require text alternatives. `web_content` marks truncation at the requested token budget.
 

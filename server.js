@@ -17,6 +17,7 @@ import TurndownService from "turndown";
 import { strikethrough, tables, taskListItems } from "turndown-plugin-gfm";
 import { JSDOM } from "jsdom";
 import { chromium } from "playwright";
+import { revealDocumentHeadings, snapshotRenderedDocument } from "./rendered-document.js";
 import { createHash, randomBytes } from "crypto";
 import { realpathSync } from "fs";
 import {
@@ -190,7 +191,7 @@ export function urlToKey(url, renderJs = true) {
     }
   }
   return createHash("sha256")
-    .update(`v3:${renderJs ? "js" : "http"}:${normalized}`)
+    .update(`v4:${renderJs ? "js" : "http"}:${normalized}`)
     .digest("hex")
     .slice(0, 32);
 }
@@ -351,6 +352,15 @@ function createTurndown(markHeading, markEnd) {
   td.use([tables, strikethrough, taskListItems]);
   td.escape = escapeMarkdownText;
   td.remove(["script", "style", "template"]);
+  td.addRule("multiLineLinkLabel", {
+    filter: node => node.nodeName === "A" && node.getAttribute("href") &&
+      node.querySelector("div, p, br") && !node.querySelector("h1, h2, h3, h4, h5, h6, pre, table, ol, ul, blockquote"),
+    replacement: (content, node) => td.options.rules.inlineLink.replacement(content.replace(/\s*\n\s*/g, " ").trim(), node),
+  });
+  td.addRule("disclosures", {
+    filter: ["details", "summary"],
+    replacement: content => `\n\n${content}\n\n`,
+  });
   td.addRule("headingLabel", {
     filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
     replacement: (content, node) => {
@@ -377,6 +387,20 @@ function createTurndown(markHeading, markEnd) {
       ? `\n\n${node.outerHTML}\n\n` : "",
   });
 
+  // Markdown image syntax discards dimensions. Preserve them for sized images
+  // using only the attributes needed to display and describe the image.
+  td.addRule("sizedImage", {
+    filter: node => node.nodeName === "IMG" && node.hasAttribute("src") &&
+      ["width", "height"].some(attr => /^\d+$/.test(node.getAttribute(attr))),
+    replacement: (_content, node) => {
+      const image = node.ownerDocument.createElement("img");
+      for (const attr of ["src", "alt", "title", "width", "height"]) {
+        const value = node.getAttribute(attr);
+        if (value !== null && (!["width", "height"].includes(attr) || /^\d+$/.test(value))) image.setAttribute(attr, value);
+      }
+      return image.outerHTML;
+    },
+  });
   // Strip inline base64 data:image URIs while keeping descriptive alt text
   td.addRule("stripDataImages", {
     filter: (node) =>
@@ -403,144 +427,6 @@ function createTurndown(markHeading, markEnd) {
 }
 
 // === FETCH ===
-// Runs inside Chromium. Copy from the live, styled document into a detached document
-// so extraction neither changes the page nor includes inactive responsive layouts.
-function snapshotRenderedDocument(limit) {
-  const size = new Blob([document.documentElement.outerHTML]).size;
-  if (size > limit) return { bytes: size };
-
-  const snapshot = document.implementation.createHTMLDocument(document.title);
-  const base = snapshot.createElement("base");
-  base.href = document.baseURI;
-  snapshot.head.append(base);
-  for (const meta of document.head?.querySelectorAll("meta[name], meta[property]") || []) {
-    snapshot.head.append(snapshot.importNode(meta, false));
-  }
-
-  function describeIconGroup(element) {
-    // Some sites communicate a value entirely by recoloring a row of icon-font glyphs.
-    // Describe the observed sequence when the publisher supplies no text equivalent.
-    if (element.childElementCount < 2) return "";
-    const icons = Array.from(element.children);
-    if (!icons.every(icon => /^(i|span)$/.test(icon.localName) && !icon.childNodes.length) ||
-        element.textContent.trim()) return "";
-    const runs = [];
-    let firstGlyph;
-    let firstFont;
-    for (const icon of icons) {
-      const before = getComputedStyle(icon, "::before");
-      const glyph = before.content.match(/^"([\p{Co}\p{S}]\uFE0F?)"$/u)?.[1];
-      if (!glyph || before.display === "none" || before.visibility !== "visible" || before.opacity === "0" ||
-          getComputedStyle(icon).opacity === "0" || !icon.getBoundingClientRect().width) return "";
-      if (firstGlyph && (glyph !== firstGlyph || before.fontFamily !== firstFont)) return "";
-      firstGlyph = glyph;
-      firstFont = before.fontFamily;
-      if (runs.at(-1)?.color === before.color) runs.at(-1).count++;
-      else runs.push({ color: before.color, count: 1 });
-    }
-    const labelIds = (element.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean);
-    const label = labelIds.map(id => document.getElementById(id)?.textContent.trim()).filter(Boolean).join(" ") ||
-      element.getAttribute("aria-label") || element.title;
-    if (label) return label;
-    const symbol = /\p{Co}/u.test(firstGlyph) ? "icons" : `“${firstGlyph}” symbols`;
-    const colors = runs.map(run => `${run.count} × ${run.color}`).join(", ");
-    return `[Visual: ${icons.length} unlabeled ${symbol}. CSS colors in source order: ${colors}]`;
-  }
-
-  function copyElement(element, parent) {
-    if (element.matches("script, style, link, template, noscript")) return;
-    const style = getComputedStyle(element);
-    if (style.display === "none" || style.contentVisibility === "hidden") return;
-    // A descendant can override inherited visibility:hidden.
-    const visible = style.visibility !== "hidden" && style.visibility !== "collapse";
-    const copy = visible ? snapshot.importNode(element, false) : snapshot.createDocumentFragment();
-    if (visible) copy.removeAttribute("hidden"); // CSS can override the HTML attribute.
-    // HTML serialization normally records the initial control state.
-    if (visible && element instanceof HTMLInputElement) {
-      if (["hidden", "password", "file"].includes(element.type)) copy.removeAttribute("value");
-      else if (element.value || element.hasAttribute("value")) copy.setAttribute("value", element.value);
-      copy.toggleAttribute("checked", element.checked);
-      if (element.type === "checkbox") {
-        if (element.indeterminate) copy.setAttribute("aria-checked", "mixed");
-        else copy.removeAttribute("aria-checked");
-      }
-      if (element.type === "file" && element.files.length) {
-        copy.type = "text";
-        copy.setAttribute("value", Array.from(element.files, file => file.name).join(", "));
-      }
-    }
-    if (visible && element instanceof HTMLTextAreaElement) {
-      copy.textContent = element.value;
-      parent.append(copy);
-      return;
-    }
-    if (visible && element instanceof HTMLSelectElement) {
-      if (!element.multiple && element.size <= 1) {
-        const selected = element.selectedOptions[0];
-        if (selected) copy.append(new Option(selected.label, selected.value, true, true));
-      } else {
-        const list = snapshot.importNode(element, true);
-        const options = Array.from(list.options);
-        for (const [i, option] of Array.from(element.options).entries()) {
-          options[i].toggleAttribute("selected", option.selected);
-          const group = option.closest("optgroup");
-          if (getComputedStyle(option).display === "none" || (group && getComputedStyle(group).display === "none")) {
-            options[i].remove();
-          }
-        }
-        for (const group of list.querySelectorAll("optgroup")) {
-          if (!group.children.length) group.remove();
-        }
-        parent.append(list);
-        return;
-      }
-      parent.append(copy);
-      return;
-    }
-    if (visible && element.localName === "span" && style.display === "block" && element.closest("pre")) {
-      copy.setAttribute("data-web2md-code-line", "");
-    }
-    if (visible) {
-      const icons = describeIconGroup(element);
-      if (icons) {
-        copy.textContent = icons;
-        parent.append(copy);
-        return;
-      }
-    }
-    if (visible && element instanceof HTMLImageElement && element.currentSrc) {
-      copy.setAttribute("src", element.currentSrc);
-      copy.removeAttribute("srcset");
-      copy.removeAttribute("sizes");
-    }
-    let children = (element.shadowRoot || element).childNodes;
-    if (element instanceof HTMLDetailsElement && !element.open) {
-      const summary = element.querySelector(":scope > summary");
-      children = summary ? [summary] : [];
-    }
-    if (element instanceof HTMLSlotElement) {
-      const assigned = element.assignedNodes({ flatten: true });
-      if (assigned.length) children = assigned;
-    }
-    for (const child of children) {
-      if (child.nodeType === Node.ELEMENT_NODE) copyElement(child, copy);
-      else if (visible && child.nodeType === Node.TEXT_NODE) copy.append(child.data);
-    }
-    parent.append(copy);
-  }
-
-  if (document.body) {
-    // Start at the body itself to respect its visibility.
-    const fragment = snapshot.createDocumentFragment();
-    copyElement(document.body, fragment);
-    if (fragment.firstElementChild?.localName === "body") snapshot.body.replaceWith(fragment.firstElementChild);
-    else snapshot.body.replaceChildren(fragment);
-  }
-  const html = snapshot.documentElement.outerHTML;
-  const bytes = new Blob([html]).size;
-  return bytes > limit ? { bytes } : { bytes, html, url: document.URL };
-}
-
 export async function fetchWithPlaywright(url, {
   maxBytes = MAX_RESPONSE_BYTES,
   idleTimeoutMs = NETWORK_IDLE_TIMEOUT_MS,
@@ -650,6 +536,7 @@ export async function fetchWithPlaywright(url, {
     let body;
     let finalUrl = page.url();
     if (doc.kind === "html") {
+      await page.evaluate(revealDocumentHeadings);
       const snapshot = await page.evaluate(snapshotRenderedDocument, maxBytes);
       checkSize(snapshot.bytes, maxBytes, finalUrl);
       body = snapshot.html;
@@ -946,6 +833,15 @@ export function extractContent(html, url, contentType = "text/html") {
     for (const icon of body?.querySelectorAll('a[aria-label], button[aria-label], [role="img"][aria-label]') || []) {
       if (!icon.textContent.trim() && !icon.querySelector("img[alt]:not([alt=''])")) {
         icon.append(doc.createTextNode(icon.getAttribute("aria-label")));
+      }
+    }
+    for (const control of body?.querySelectorAll("[aria-pressed], [role=tab][aria-selected], [role=option][aria-selected]") || []) {
+      const pressed = control.hasAttribute("aria-pressed");
+      const state = control.getAttribute(pressed ? "aria-pressed" : "aria-selected");
+      const label = pressed ? "pressed" : "selected";
+      if (["true", "false", "mixed"].includes(state)) {
+        const description = state === "mixed" ? "mixed" : state === "true" ? label : `not ${label}`;
+        control.append(doc.createTextNode(` (${description})`));
       }
     }
 

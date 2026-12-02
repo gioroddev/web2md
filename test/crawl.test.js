@@ -400,6 +400,94 @@ it("uses a publisher's icon label and describes the observed colors of an unlabe
   assert.doesNotMatch(markdown, /rating|stars/i);
 });
 
+it("preserves separated dashboard labels, named actions, visible frames and toggle states", async () => {
+  const url = serve("/dashboard-labels", "text/html", `<style>
+    .row{display:flex;gap:12px}.stack{display:grid}.upper{text-transform:uppercase}.transparent{opacity:0}
+    </style><main><h1>Overview</h1>
+    <div class="row"><span>Requirements</span><span>62</span><span>69</span></div>
+    <div class="stack"><span>Current price</span><b>$79</b></div><p class="upper">passed</p>
+    <svg width="200" height="80" aria-label="Status"><text x="0" y="15"><tspan class="line">FAIL</tspan><tspan class="line">43.8%</tspan></text>
+      <text x="40" y="45">0.2</text><text x="90" y="45">0.4</text><text style="opacity:0">invisible axis</text>
+      <a href="/data"><text x="0" y="70">View data</text></a><desc>Share of findings</desc></svg>
+    <a href="/report"><svg width="20" height="20"><path d="M0 0h12v12Z"/></svg><span class="transparent">Open report</span></a>
+    <a href="/home" aria-label="Go home"><svg aria-label="Brand" width="18" height="18"></svg></a>
+    <a href="/contact"><div>Contact</div><div>our team</div></a>
+    <div style="display:flex"><button aria-pressed="false">Monthly</button><button aria-pressed="true">Annual</button></div>
+    <button role="tab" aria-selected="true">Overview</button>
+    <details open><summary>One section</summary><p>First item</p></details><details><summary>Next section</summary><p>Closed item</p></details>
+    <iframe src="/pixel" width="1" height="1" style="border:0" title="Tracking frame"></iframe>
+    <iframe src="/tour" title="Product tour"></iframe></main>`);
+  const { markdown } = await fetchAndParse(url);
+  assert.match(markdown, /Requirements 62 69/);
+  assert.match(markdown, /Current price {2}\n\*\*\$79\*\*/);
+  assert.match(markdown, /PASSED/);
+  assert.match(markdown, /Status · FAIL 43\.8% · 0\.2 · 0\.4/);
+  assert.ok(markdown.includes(`[View data](${origin}/data) · Share of findings`));
+  assert.ok(markdown.includes(`[Open report](${origin}/report)`));
+  assert.ok(markdown.includes(`[Go home](${origin}/home)`));
+  assert.ok(markdown.includes(`[Contact our team](${origin}/contact)`));
+  assert.match(markdown, /Monthly \(not pressed\) Annual \(pressed\)/);
+  assert.match(markdown, /Overview \(selected\)/);
+  assert.match(markdown, /One section\n\nFirst item\n\nNext section/);
+  assert.ok(markdown.includes(`[Product tour](${origin}/tour)`));
+  assert.doesNotMatch(markdown, /Closed item|Tracking frame|invisible axis/);
+});
+
+it("preserves the display size and link of a scaled icon", async () => {
+  serve("/logo.svg", "image/svg+xml", '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="480"><circle r="200"/></svg>');
+  const url = serve("/small-icon", "text/html", '<p>Status <a href="/account"><img alt="Account" style="width:20px;height:20px" src="/logo.svg" data-extra="unused"></a></p>');
+  const { markdown } = await fetchAndParse(url);
+  assert.ok(markdown.includes(`[<img src="${origin}/logo.svg" alt="Account" width="20" height="20">](${origin}/account)`));
+  assert.doesNotMatch(markdown, /data-extra/);
+});
+
+it("reads a section revealed by scrolling and preserves the initial viewport and closed sections", async () => {
+  const url = serve("/late-section", "text/html", `<main><h1>Tour</h1><p id="position">At the top</p>
+    <div style="height:1800px"></div><section style="opacity:0"><h2>Book a demo</h2><p>Pick a time</p></section>
+    <section style="opacity:0"><h2>Unreleased offer</h2></section><details><summary>Archive</summary><h2>Old offer</h2></details>
+    <script>const section=document.querySelector("section");
+      new IntersectionObserver(entries=>{
+        if(entries[0].isIntersecting) section.style.opacity=1;
+      }).observe(section);
+      addEventListener("scroll",()=>document.querySelector("#position").textContent=scrollY?"Scrolled away":"At the top");
+    </script></main>`);
+  const { markdown } = await fetchAndParse(url);
+  assert.match(markdown, /## Book a demo\n\nPick a time/);
+  assert.match(markdown, /At the top/);
+  assert.doesNotMatch(markdown, /Unreleased offer|Old offer|Scrolled away/);
+});
+
+it("keeps every drawn Plotly point with its trace and excludes hidden and out-of-range data", async () => {
+  const url = serve("/plot", "text/html", `<h1>Trend</h1>
+    <div class="js-plotly-plot"><svg width="120" height="100">
+      <g class="pielayer"><g class="trace"><g class="slice"><path class="surface"/><path class="surface"/><path class="surface"/></g></g></g>
+      <g class="barlayer"><g class="trace"><g class="point"><path/><path/></g></g></g>
+      <g class="scatterlayer"><g class="trace"><g class="points"><path class="point"/><path class="point"/><path class="point"/></g></g>
+      <g class="trace" style="display:none"><g class="points"><path class="point"/></g></g></g>
+    </svg></div><script>
+      const plot = document.querySelector(".js-plotly-plot");
+      plot.data = [{name:"Status"}, {name:"By size"}, {name:"Daily"}, {name:"Disabled"}];
+      const axis = {type:"linear", range:[0,10], _length:100, c2p:x=>x*10, c2d:x=>x};
+      plot._fullLayout = {xaxis:axis, yaxis:axis};
+      function bind(group, type, index, points, extra = {}) {
+        const trace = {type, index, xaxis:"x", yaxis:"y", visible:true, ...extra};
+        points[0].trace = trace;
+        group.__data__ = points;
+        [...group.querySelectorAll("path")].forEach((mark, i) => { mark.__data__ = points[i]; });
+      }
+      const groups = plot.querySelectorAll("g.trace");
+      bind(groups[0], "pie", 0, [{label:"Pass",v:7},{label:"Manual",v:2},{label:"Muted",v:99,hidden:true}]);
+      bind(groups[1], "bar", 1, [{p:2,s:3,b:0},{p:4,s:8,b:5}], {orientation:"h"});
+      bind(groups[2], "scatter", 2, [{x:1,y:2},{x:2,y:7},{x:90,y:99}]);
+      bind(groups[3], "scatter", 3, [{x:5,y:9}]);
+    </script>`);
+  const { markdown } = await fetchAndParse(url);
+  assert.match(markdown, /Plotted values \(Status\)[\s\S]*\| Pass \| 7 \|\n\| Manual \| 2 \|/);
+  assert.match(markdown, /Plotted values \(By size\)[\s\S]*\| 3 \| 2 \|\n\| 8 \| 4 \|/);
+  assert.match(markdown, /Plotted values \(Daily\)[\s\S]*\| 1 \| 2 \|\n\| 2 \| 7 \|/);
+  assert.doesNotMatch(markdown, /Muted|Disabled|\b99\b/);
+});
+
 it("keeps fixed-width plain text literal and recognizes explicitly named Markdown documents", async () => {
   const text = "Code     Result\n200      OK\n# a literal comment\n<table>   &amp;\n```\n";
   const url = serve("/registry.txt", "text/plain", text);
