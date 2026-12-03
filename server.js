@@ -45,6 +45,7 @@ const CHARS_PER_TOKEN = 4;
 const NAVIGATION_TIMEOUT_MS = 15000;
 const FETCH_TIMEOUT_MS = 30000;
 const NETWORK_IDLE_TIMEOUT_MS = 10000;
+const PENDING_REQUEST_GRACE_MS = 5000;
 const MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MB
 const MAX_EXCERPTS_PER_SECTION = 3;
 const MAX_SEARCH_SECTIONS = 20;
@@ -436,10 +437,12 @@ function createTurndown(markHeading, markEnd) {
 export async function fetchWithPlaywright(url, {
   maxBytes = MAX_RESPONSE_BYTES,
   idleTimeoutMs = NETWORK_IDLE_TIMEOUT_MS,
+  graceMs = PENDING_REQUEST_GRACE_MS,
 } = {}) {
   const browser = await chromium.launch({ headless: true });
   let failure;
   let timer;
+  let pendingRequests = 0;
   try {
     const chromeVersion = browser.version() || "136.0.0.0";
     const context = await browser.newContext({
@@ -528,8 +531,15 @@ export async function fetchWithPlaywright(url, {
       } catch (error) {
         if (error.name !== "TimeoutError") throw error;
         // Polling can prevent global network idle. Give data and code already in
-        // flight time to arrive before taking the snapshot, within the render deadline.
-        await Promise.all(Array.from(pageResources.values(), resource => resource.loaded));
+        // flight time to arrive, but don't let a request that never ends (such as an
+        // ad or analytics beacon) fail a page that has already rendered.
+        let graceTimer;
+        await Promise.race([
+          Promise.all(Array.from(pageResources.values(), resource => resource.loaded)),
+          new Promise(resolve => { graceTimer = setTimeout(resolve, graceMs); }),
+        ]);
+        clearTimeout(graceTimer);
+        pendingRequests = pageResources.size;
       }
       await page.waitForTimeout(500);
       await page.waitForFunction(() => ![...document.querySelectorAll(
@@ -553,7 +563,7 @@ export async function fetchWithPlaywright(url, {
       body = raw.base64Encoded ? decodeBytes(Buffer.from(raw.body, "base64"), doc.contentType) : raw.body;
     }
     if (failure || mainDocument !== doc) throw failure || new Error(`Page navigated during extraction of ${url}`);
-    return { body, contentKind: doc.kind, contentType: doc.contentType, finalUrl: validateUrl(finalUrl) };
+    return { body, contentKind: doc.kind, contentType: doc.contentType, finalUrl: validateUrl(finalUrl), pendingRequests };
   } catch (error) {
     throw failure || error;
   } finally {
@@ -1031,6 +1041,7 @@ async function executeFetchAndParse(validUrl, renderJs) {
     searchSections,
     totalTokens,
     fetchMethod: renderJs ? "playwright" : "simple",
+    pendingRequests: fetched.pendingRequests || 0,
     fetchedAt: new Date().toISOString(),
   };
 }
@@ -1078,7 +1089,10 @@ function sourceLine(data) {
   const source = requested.href === data.finalUrl
     ? `Source: ${data.url}`
     : `Source: ${data.finalUrl}\nRequested: ${data.url}`;
-  return `${source}\nFetched: ${data.fetchedAt}`;
+  const pending = data.pendingRequests
+    ? `\nNote: ${data.pendingRequests} page request(s) were still loading at capture. Content that depends on them may be missing; use refresh=true to retry.`
+    : "";
+  return `${source}\nFetched: ${data.fetchedAt}${pending}`;
 }
 
 export async function getOutline(url, renderJs = true, refresh = false) {
