@@ -252,6 +252,8 @@ Chromium briefly scrolls to up to six laid-out, transparent, offscreen heading p
 
 The result represents the page state reached by that navigation. Signing in, clicking a tab, scrolling to load more records, or choosing a different viewport can reveal other content. Embedded frames are linked by URL. Images use their links or alt text. For a row of identical icon-font glyphs, the browser uses the publisher's label when available. An unlabeled row can report the observed icon count and CSS colors. Assigning those colors a meaning, such as a rating, requires a text alternative. Canvas and video also require text alternatives. `web_content` marks truncation at the requested token budget.
 
+If the network stays busy for 10 seconds, web2md gives requests already in flight up to 5 more seconds, then captures the page. A request that never finishes, such as an analytics beacon, doesn't fail the crawl. The output header then notes how many requests were still loading, because content that depends on them may be missing.
+
 Static mode (`render_js=false`) reads the HTTP response with a 30-second timeout. Plain text uses a fenced block so columns, indentation, and literal markup survive Markdown rendering. Markdown documents retain their structure, including files served as `text/plain` with a `.md` or `.markdown` extension. JSON retains the original numbers and keys. The tools return an error for a failed render, an incomplete or unsuccessful HTTP response, unsupported media, an empty extraction, or a main document over 10 MiB. The size limit applies to decoded document bytes and the rendered HTML snapshot.
 
 ## Cache

@@ -173,6 +173,17 @@ it("waits for pending page data when the network-idle wait expires", async () =>
   assert.doesNotMatch(result.body, /Checking/);
 });
 
+it("captures a rendered page when a request never finishes and reports it as pending", async () => {
+  routes.set("/beacon", () => {}); // never responds, like a stuck analytics beacon
+  const url = serve("/priced", "text/html", `<main><h1>Prices</h1><p id="price">Loading</p></main><script>
+    document.querySelector("#price").textContent = "$0.0184 per GB";
+    fetch("/beacon", { method: "POST" });
+  </script>`);
+  const result = await fetchWithPlaywright(url, { idleTimeoutMs: 50, graceMs: 200 });
+  assert.match(result.body, /\$0\.0184 per GB/);
+  assert.equal(result.pendingRequests, 1);
+});
+
 it("preserves unlabelled static text and rejects unlabelled binary documents", async () => {
   routes.set("/raw", (_req, res) => res.end("One <widget> literal\nTwo values"));
   routes.set("/binary", (_req, res) => res.end(Buffer.from("%PDF-1.7")));
